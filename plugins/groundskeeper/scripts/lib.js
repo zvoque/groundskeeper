@@ -75,11 +75,17 @@ function readUsage(P) {
   return map;
 }
 
+// A ~/.claude/skills entry is very often a symlink into a git repo (a dotfiles
+// checkout, a shared skills library) rather than a real directory. statSync
+// follows the link; Dirent.isDirectory() does not, which is why filtering on it
+// used to hide every linked skill — on a symlink-managed setup, all of them.
+function isDir(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
 function listDirs(d) {
-  try {
-    return fs.readdirSync(d, { withFileTypes: true })
-      .filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch { return []; }
+  try { return fs.readdirSync(d).filter((n) => isDir(path.join(d, n))); }
+  catch { return []; }
 }
 
 function pluginNameFor(skillMd) {
@@ -94,30 +100,52 @@ function pluginNameFor(skillMd) {
   return '';
 }
 
-function findPluginSkillMds(root) {
+// Finds every <...>/skills/<name>/SKILL.md beneath root, descending through
+// symlinked directories (see isDir). The depth cap bounds the walk; the
+// visited-realpath set is what stops a link pointing back up the tree from
+// reporting the same skill twice under two paths.
+function findSkillMds(root) {
   const out = [];
+  const seen = new Set();
   const re = /[\\/]skills[\\/][^\\/]+[\\/]SKILL\.md$/;
   (function walk(dir, depth) {
     if (depth > 8) return;
+    let real;
+    try { real = fs.realpathSync(dir); } catch { return; }
+    if (seen.has(real)) return;
+    seen.add(real);
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) {
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) walk(full, depth + 1);
-      else if (e.isFile() && e.name === 'SKILL.md' && re.test(full)) out.push(full);
+    try { entries = fs.readdirSync(dir); } catch { return; }
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      if (isDir(full)) walk(full, depth + 1);
+      else if (name === 'SKILL.md' && re.test(full)) out.push(full);
     }
   })(root, 0);
   return out;
 }
 
+// An entry in ~/.claude/skills is one of two shapes, and only the first was
+// ever recognised:
+//   <entry>/SKILL.md                  — a single skill, keyed <entry>
+//   <entry>/**/skills/<name>/SKILL.md — a library, keyed <entry>:<name>
+// The second is how Claude Code loads a skills-dir plugin, so a whole personal
+// library used to scan as zero skills.
 function discover(P) {
   const rows = [];
   for (const name of listDirs(P.PERSONAL_SKILLS)) {
-    const sm = path.join(P.PERSONAL_SKILLS, name, 'SKILL.md');
-    if (!fs.existsSync(sm)) continue;
-    rows.push({ scope: 'personal', key: name, plugin: '', path: sm, mtime: mtimeS(sm) });
+    const entry = path.join(P.PERSONAL_SKILLS, name);
+    const sm = path.join(entry, 'SKILL.md');
+    if (fs.existsSync(sm)) {
+      rows.push({ scope: 'personal', key: name, plugin: '', path: sm, mtime: mtimeS(sm) });
+      continue;
+    }
+    for (const lsm of findSkillMds(entry)) {
+      const skill = path.basename(path.dirname(lsm));
+      rows.push({ scope: 'personal', key: `${name}:${skill}`, plugin: name, path: lsm, mtime: mtimeS(lsm) });
+    }
   }
-  for (const sm of findPluginSkillMds(P.PLUGINS_DIR)) {
+  for (const sm of findSkillMds(P.PLUGINS_DIR)) {
     const skill = path.basename(path.dirname(sm));
     const plugin = pluginNameFor(sm) || 'unknown';
     rows.push({ scope: 'plugin', key: `${plugin}:${skill}`, plugin, path: sm, mtime: mtimeS(sm) });
@@ -141,6 +169,19 @@ function writeState(P, st) {
   const tmp = P.GK_STATE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(st, null, 2));
   fs.renameSync(tmp, P.GK_STATE);
+}
+
+// The one gate on disabling, asked ahead of time so a cold row can be reported
+// without implying it can be pruned. A composite key is a library or plugin
+// skill; a path resolving outside the personal skills dir is a symlink into the
+// git repo that owns it, and moving that would reach into someone's worktree.
+// disableOne calls this, so report and prune cannot disagree.
+function isRemovable(P, row) {
+  if (row.scope !== 'personal' || row.key.includes(':')) return false;
+  const src = path.join(P.PERSONAL_SKILLS, row.key);
+  if (!isDir(src)) return false;
+  try { return path.dirname(fs.realpathSync(src)) === fs.realpathSync(P.PERSONAL_SKILLS); }
+  catch { return false; }
 }
 
 // suppression resolver: kept (permanent) or snoozed (until ts)
@@ -184,6 +225,7 @@ function report(P) {
       scope: d.scope, key: d.key, plugin: d.plugin,
       uses: u ? u.count : 0, last_ts: u ? u.last : null,
       age, idle, cold, suppressed: !!s, supp: s,
+      removable: isRemovable(P, d),
     };
   });
 
@@ -192,6 +234,7 @@ function report(P) {
     last_used: r.last_ts ? isoDay(r.last_ts) : null,
     days_cold: Math.floor(r.idle / 86400),
     uses: r.uses,
+    removable: r.removable,
   }));
 
   const coldRows = rows.filter((r) => r.cold && !r.suppressed);
@@ -247,16 +290,10 @@ function snoozeRemove(P, name) {
 
 // ---- disable / restore ----
 function disableOne(P, name) {
-  if (name.includes(':')) return `skip '${name}': plugin skills can't be disabled individually`;
+  if (!isRemovable(P, { scope: 'personal', key: name })) {
+    return `skip '${name}': can't be disabled — not a real directory in ${P.PERSONAL_SKILLS}`;
+  }
   const src = path.join(P.PERSONAL_SKILLS, name);
-  let st;
-  try { st = fs.statSync(src); } catch { return `skip '${name}': not found in ${P.PERSONAL_SKILLS}`; }
-  if (!st.isDirectory()) return `skip '${name}': not a directory`;
-
-  const resolved = fs.realpathSync(src);
-  const base = fs.realpathSync(P.PERSONAL_SKILLS);
-  if (path.dirname(resolved) !== base) return `skip '${name}': refusing path outside skills dir`;
-
   fs.mkdirSync(P.GRAVEYARD, { recursive: true });
   const dst = path.join(P.GRAVEYARD, name);
   if (fs.existsSync(dst)) return `skip '${name}': already in graveyard`;
@@ -305,7 +342,7 @@ function restoreOne(P, name) {
 }
 
 module.exports = {
-  paths, nowS, report, discover, readUsage,
+  paths, nowS, report, discover, readUsage, isRemovable,
   readConfig, setConfig, DEFAULTS, CONFIG_KEYS,
   readState, writeState, keepAdd, keepRemove, snoozeAdd, snoozeRemove,
   disableOne, restoreOne,

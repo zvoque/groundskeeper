@@ -25,6 +25,10 @@ Restart the session so the hooks load. Usage logs immediately; cold flags appear
 - A `SessionStart` hook prints at most **one reminder line, at most once per `nudge_days`** (default 7), and only if non-suppressed cold skills exist (~20 tokens/week).
 - `/skill-audit` scans and reports. `/skill-cleanup` interactively prunes.
 
+### What counts as a skill
+
+An entry in `~/.claude/skills` is either one skill (`<entry>/SKILL.md`) or a **library** of them (`<entry>/skills/<name>/SKILL.md`, the layout Claude Code loads as a skills-dir plugin), keyed `<entry>:<name>`. Entries that are **symlinks** into another repo — a dotfiles checkout, a shared skills repo — are followed. `~/.claude/plugins` is walked the same way.
+
 ### "Cold" definition (configurable)
 
 A skill is cold when it hasn't been invoked in **`cold_days`** (default **45**), ignoring any skill first seen less than **`grace_days`** (default 14) ago. Never-used skills are measured idle from when tracking began, so a fresh install flags nothing until it has observed for the cold window.
@@ -38,7 +42,11 @@ Kept and snoozed skills never appear in cold reports or nudges.
 
 ### Removal is reversible
 
-Disabling **moves** a skill to `~/.claude/skills-disabled/<name>/` with a restore note. Nothing is deleted; restore anytime. Only **personal** skills (`~/.claude/skills`) are removable — plugin skills are reported on (and a fully-cold plugin is flagged), but never individually deleted.
+Disabling **moves** a skill to `~/.claude/skills-disabled/<name>/` with a restore note. Nothing is deleted; restore anytime.
+
+Only a personal skill whose real directory sits in `~/.claude/skills` can be disabled, and each report row carries a **`removable`** boolean saying whether it is. Plugin skills, library skills, and symlinked-in skills are report-only: the directory belongs to something else, so moving it would reach into that repo's working tree. `audit.js disable` refuses them and `/skill-cleanup` never offers them — keep and snooze are the actions that work on every row. (A plugin whose skills are *all* cold is still flagged, so you can disable the whole plugin.)
+
+On a skills dir managed entirely by symlink, that makes groundskeeper a reporting tool rather than a pruning one: cold skills are listed, and you prune them in the repo that owns them.
 
 ## Commands
 
